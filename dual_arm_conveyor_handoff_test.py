@@ -1,18 +1,21 @@
-"""Single-scene integration test: precision moving conveyor pickup + Aleks's dual-arm handoff.
+"""Two-conveyor integration test: local tracking pickup + Aleks's dual-arm handoff.
 
 Run alongside end_effectors.py and object_interaction.py:
-    python dual_arm_conveyor_handoff_test.py
+    python dual_arm_conveyor_handoff_v2.py
 
 Optional non-graphical mode for testing:
-    python dual_arm_conveyor_handoff_test.py --direct
+    python dual_arm_conveyor_handoff_v2.py --direct
 
-Proven input: moving_conveyor_pickup_precision.py (single-arm pickup).
-Integrated motion/planning: Aleks's standalone transfer file (submitted in chat).
-Ownership: original ObjectInteraction class, one fixed constraint at a time.
+Pickup: measured-position tracking ONLY inside a small zone near Robot A,
+then stabilizing at the known inner-edge contact point (no entire-belt pursuit).
+Use --fixed-pickup for the previously validated non-tracking interception.
+Handoff and robot B placement use Aleks's existing planning implementation.
+After robot B releases, Conveyor B carries the cube around its ellipse.
 
-The belt tiles are VISUAL-ONLY. Grasps are simulated fixed constraints, not
-physical finger/suction interactions. One-object integration milestone, not
-full production sorting logic. The script intentionally does not modify main.py.
+NOTE: Belt tiles are VISUAL-ONLY. Belt loads are moved kinematically by code.
+Finger and suction grasps remain simulated fixed constraints, not physical contacts.
+Collision checks cover the rectangular platforms, not animated visual tiles.
+This standalone test does NOT change main.py.
 """
 
 
@@ -31,6 +34,7 @@ from end_effectors import (
 )
 from object_interaction import ObjectInteraction
 
+print("[STARTUP] Two-conveyor handoff test starting", flush=True)
 
 # ============================================================
 # CONFIGURATION
@@ -51,20 +55,36 @@ TABLE_HEIGHT = 0.35
 CUBE_SIZE = 0.10
 CUBE_Z = TABLE_HEIGHT + CUBE_SIZE / 2
 
-TABLE_A_X = -1.05
-TABLE_B_X = 1.05
+# The former destination table is replaced with Conveyor B.
 
 # One object first; retain the placed object to inspect the result.
 MAX_OBJECTS = 1
 
 # Proven conveyor settings from the precision interception test.
-BELT_CENTER = np.array([-1.75, 0.0])
+BELT_CENTER = np.array([-1.75, 0.0])  # Conveyor A (left)
+BELT_B_CENTER = np.array([1.75, 0.0])  # Conveyor B (right)
 BELT_RADIUS_X = 0.64
 BELT_RADIUS_Y = 0.76
 BELT_ANGULAR_SPEED = 1.10
 BELT_HALF_EXTENTS = [0.72, 0.84, TABLE_HEIGHT / 2]
 BELT_TILE_COUNT = 100
-BELT_VISUAL_UPDATE_EVERY = 4  # 60 Hz visuals, 240 Hz object + physics
+BELT_VISUAL_UPDATE_EVERY = 4  # 60 Hz visuals, 240 Hz loads + physics
+
+# Local measured-cube-position following. Tracking is disabled beyond these
+# XY distances from the inner-edge pickup position. The arm never pursues an
+# object around the whole ellipse.
+TRACK_WINDOW_X = 0.14
+TRACK_WINDOW_Y = 0.24
+TRACK_FOLLOW_GAIN = 0.20   # conservative proportional XY following
+TRACK_MAX_SHIFT = 0.045  # do not move farther than 4.5 cm from pickup
+TRACK_LOCK_RADIUS = 0.11  # taper motion to zero before contact
+TRACK_MAX_PASSES = 2
+TRACK_CAPTURE_MAX_ERROR = 0.022  # tighter than the 3.5 cm grasp limit
+FIXED_PICKUP_MODE = "--fixed-pickup" in sys.argv
+
+# After release, the destination belt takes over the object's pose using
+# the ellipse nearest the actual release position (no instant distant jumps).
+MAX_DESTINATION_SNAP = 0.035  # max allowed move onto the exact belt centerline
 
 CONTACT_TOLERANCE = 0.035
 PRECISION_GOAL = 0.010
@@ -81,7 +101,13 @@ SUCTION_SIDE = p.getQuaternionFromEuler(
 )
 
 PREFERRED_HANDOFF = np.array([-0.20, 0.20, 0.75])
-PREFERRED_PLACE = np.array([1.12, 0.05, CUBE_Z])
+# Equivalent to the previously successful (1.12, 0.05) Table B placement,
+# but exactly ON the destination conveyor's inner-edge oval track.
+PREFERRED_PLACE = np.array([
+    BELT_B_CENTER[0] - BELT_RADIUS_X * math.cos(0.065),
+    BELT_B_CENTER[1] + BELT_RADIUS_Y * math.sin(0.065),
+    CUBE_Z,
+])
 
 HANDOFF_ORIENTATIONS = [
     p.getQuaternionFromEuler([0, 0, 0]),
@@ -143,52 +169,50 @@ p.loadURDF("plane.urdf")
 
 
 # ============================================================
-# CONVEYOR A + DESTINATION TABLE B
+# TWO OVAL CONVEYORS — A (PICKUP) AND B (DESTINATION)
 # ============================================================
 
-# The full rectangular collision support is intentionally the same as the
-# successfully tested precision-interception prototype. The circulating
-# colored tiles are visual-only and move along the oval.
+# Same successful rectangular collision surface with visible oval tiles.
+# Neither colored tile ring supplies friction or physical belt motion.
 platform_collision = p.createCollisionShape(
     p.GEOM_BOX, halfExtents=BELT_HALF_EXTENTS
 )
-platform_visual = p.createVisualShape(
-    p.GEOM_BOX, halfExtents=BELT_HALF_EXTENTS,
-    rgbaColor=[0.15, 0.40, 0.70, 1]
-)
-platform_a = p.createMultiBody(
-    baseMass=0,
-    baseCollisionShapeIndex=platform_collision,
-    baseVisualShapeIndex=platform_visual,
-    basePosition=[BELT_CENTER[0], BELT_CENTER[1], TABLE_HEIGHT / 2]
-)
 
-belt_tiles = []
-for i in range(BELT_TILE_COUNT):
-    tile_visual = p.createVisualShape(
-        p.GEOM_BOX,
-        halfExtents=[0.035, 0.028, 0.006],
-        rgbaColor=([0.08, 0.13, 0.18, 1] if i % 2
-                   else [0.92, 0.72, 0.18, 1])
+
+def create_conveyor(center, color, tile_colors):
+    platform_visual = p.createVisualShape(
+        p.GEOM_BOX, halfExtents=BELT_HALF_EXTENTS, rgbaColor=color
     )
-    belt_tiles.append(p.createMultiBody(
+    body = p.createMultiBody(
         baseMass=0,
-        baseVisualShapeIndex=tile_visual,
-        basePosition=[BELT_CENTER[0], BELT_CENTER[1], TABLE_HEIGHT + 0.008]
-    ))
-
-
-def create_table(x, color):
-    half = [0.175, 0.20, TABLE_HEIGHT / 2]
-    collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=half)
-    visual = p.createVisualShape(p.GEOM_BOX, halfExtents=half, rgbaColor=color)
-    return p.createMultiBody(
-        baseMass=0, baseCollisionShapeIndex=collision,
-        baseVisualShapeIndex=visual, basePosition=[x, 0, TABLE_HEIGHT / 2]
+        baseCollisionShapeIndex=platform_collision,
+        baseVisualShapeIndex=platform_visual,
+        basePosition=[center[0], center[1], TABLE_HEIGHT / 2],
     )
+    tiles = []
+    for i in range(BELT_TILE_COUNT):
+        tile_visual = p.createVisualShape(
+            p.GEOM_BOX,
+            halfExtents=[0.035, 0.028, 0.006],
+            rgbaColor=tile_colors[i % len(tile_colors)],
+        )
+        tile = p.createMultiBody(
+            baseMass=0,
+            baseVisualShapeIndex=tile_visual,
+            basePosition=[center[0], center[1], TABLE_HEIGHT + 0.008],
+        )
+        tiles.append(tile)
+    return body, tiles
 
 
-table_b = create_table(TABLE_B_X, [0.2, 0.8, 0.45, 1])
+platform_a, tiles_a = create_conveyor(
+    BELT_CENTER, [0.15, 0.40, 0.70, 1],
+    [[0.08, 0.13, 0.18, 1], [0.92, 0.72, 0.18, 1]],
+)
+platform_b, tiles_b = create_conveyor(
+    BELT_B_CENTER, [0.15, 0.55, 0.40, 1],
+    [[0.08, 0.18, 0.14, 1], [0.28, 0.86, 0.56, 1]],
+)
 
 # ============================================================
 # ROBOTS
@@ -224,52 +248,103 @@ for robot, tool in [
 
 
 # ============================================================
-# PHYSICS HELPERS — BELT ADVANCES THROUGHOUT ALL HANDOFF MOTIONS
+# PHYSICS HELPERS — BOTH BELTS KEEP RUNNING DURING ALL ARM MOTIONS
 # ============================================================
 
 elapsed = 0.0
 step_counter = 0
 conveyor_cube = None
 conveyor_controls_cube = False
+belt_b_cube = None
+belt_b_controls_cube = False
+belt_b_phase_offset = 0.0
+belt_b_carry_orientation = [0, 0, 0, 1]
+
+
+def ellipse_path(center, phase, height=CUBE_Z):
+    return np.array([
+        center[0] + BELT_RADIUS_X * math.cos(phase),
+        center[1] + BELT_RADIUS_Y * math.sin(phase),
+        height,
+    ])
 
 
 def cube_path(t):
-    phase = BELT_ANGULAR_SPEED * t
-    return np.array([
-        BELT_CENTER[0] + BELT_RADIUS_X * math.cos(phase),
-        BELT_CENTER[1] + BELT_RADIUS_Y * math.sin(phase),
-        CUBE_Z
-    ])
+    return ellipse_path(BELT_CENTER, BELT_ANGULAR_SPEED * t)
+
+
+def update_tiles(tiles, center, t):
+    for i, tile in enumerate(tiles):
+        phase = BELT_ANGULAR_SPEED * t + 2 * math.pi * i / BELT_TILE_COUNT
+        position = ellipse_path(center, phase, TABLE_HEIGHT + 0.008)
+        tangent = math.atan2(
+            BELT_RADIUS_Y * math.cos(phase),
+            -BELT_RADIUS_X * math.sin(phase),
+        )
+        p.resetBasePositionAndOrientation(
+            tile, position.tolist(), p.getQuaternionFromEuler([0, 0, tangent])
+        )
 
 
 def step():
     global elapsed, step_counter
-    # Move visual tiles at 60 Hz, without slowing the 240 Hz collision / cube updates.
     if step_counter % BELT_VISUAL_UPDATE_EVERY == 0:
-        for i, tile in enumerate(belt_tiles):
-            phase = (BELT_ANGULAR_SPEED * elapsed
-                     + 2 * math.pi * i / BELT_TILE_COUNT)
-            x = BELT_CENTER[0] + BELT_RADIUS_X * math.cos(phase)
-            y = BELT_CENTER[1] + BELT_RADIUS_Y * math.sin(phase)
-            tangent = math.atan2(BELT_RADIUS_Y * math.cos(phase),
-                                 -BELT_RADIUS_X * math.sin(phase))
-            p.resetBasePositionAndOrientation(
-                tile, [x, y, TABLE_HEIGHT + 0.008],
-                p.getQuaternionFromEuler([0, 0, tangent])
-            )
+        update_tiles(tiles_a, BELT_CENTER, elapsed)
+        update_tiles(tiles_b, BELT_B_CENTER, elapsed)
 
-    # The belt controls the cube ONLY until ObjectInteraction attaches it.
-    # Afterward, fixed constraints and gravity must control the cube, never
-    # another resetBasePositionAndOrientation call.
+    # Conveyor A controls an ungrasped cube. Never reset its pose while one
+    # of ObjectInteraction's fixed constraints owns it.
     if conveyor_controls_cube and conveyor_cube is not None:
         p.resetBasePositionAndOrientation(
             conveyor_cube, cube_path(elapsed).tolist(), [0, 0, 0, 1]
         )
         p.resetBaseVelocity(conveyor_cube, [0, 0, 0], [0, 0, 0])
 
+    # Robot B's released cube moves with the second conveyor. This is an
+    # explicitly kinematic approximation of belt transport, not friction.
+    if belt_b_controls_cube and belt_b_cube is not None:
+        phase = BELT_ANGULAR_SPEED * elapsed + belt_b_phase_offset
+        target = ellipse_path(BELT_B_CENTER, phase)
+        p.resetBasePositionAndOrientation(
+            belt_b_cube, target.tolist(), belt_b_carry_orientation
+        )
+        p.resetBaseVelocity(belt_b_cube, [0, 0, 0], [0, 0, 0])
+
     p.stepSimulation()
     elapsed += DT
     step_counter += 1
+
+
+def register_cube_on_belt_b(cube):
+    """Hand released cube to B belt at its nearest ellipse point.
+
+    Must be called ONLY after ObjectInteraction.release_object(robot_b).
+    """
+    global belt_b_cube, belt_b_controls_cube
+    global belt_b_phase_offset, belt_b_carry_orientation
+
+    position, orientation = p.getBasePositionAndOrientation(cube)
+    position = np.asarray(position)
+    dx = (position[0] - BELT_B_CENTER[0]) / BELT_RADIUS_X
+    dy = (position[1] - BELT_B_CENTER[1]) / BELT_RADIUS_Y
+    phase = math.atan2(dy, dx)
+    snapped = ellipse_path(BELT_B_CENTER, phase)
+    snap_error = float(np.linalg.norm(snapped - position))
+
+    if snap_error > MAX_DESTINATION_SNAP:
+        raise RuntimeError(
+            f"Robot B released cube too far from conveyor track: "
+            f"snap={snap_error:.4f} m (limit {MAX_DESTINATION_SNAP:.3f} m)"
+        )
+
+    belt_b_cube = cube
+    belt_b_phase_offset = phase - BELT_ANGULAR_SPEED * elapsed
+    belt_b_carry_orientation = orientation
+    belt_b_controls_cube = True
+    print(
+        f"Conveyor B now carries cube; initial belt alignment: "
+        f"{snap_error * 1000:.1f} mm", flush=True
+    )
 
 
 def simulate(steps=30):
@@ -383,7 +458,7 @@ ik_plane = p.loadURDF(
 IK_TABLES = {}
 for name, x, half in [
     ("Conveyor A", BELT_CENTER[0], BELT_HALF_EXTENTS),
-    ("Table B", TABLE_B_X, [0.175, 0.20, TABLE_HEIGHT / 2]),
+    ("Conveyor B", BELT_B_CENTER[0], BELT_HALF_EXTENTS),
 ]:
     ghost_shape = p.createCollisionShape(
         p.GEOM_BOX, halfExtents=half, physicsClientId=ik_client
@@ -648,7 +723,7 @@ def cube_clearance_valid(
 
     for name, x, half_x, half_y in [
         ("Conveyor A", BELT_CENTER[0], BELT_HALF_EXTENTS[0], BELT_HALF_EXTENTS[1]),
-        ("Table B", TABLE_B_X, 0.175, 0.20),
+        ("Conveyor B", BELT_B_CENTER[0], BELT_HALF_EXTENTS[0], BELT_HALF_EXTENTS[1]),
     ]:
         overlap = (
             abs(cube_position[0] - x) < half_x + CUBE_SIZE / 2
@@ -660,7 +735,7 @@ def cube_clearance_valid(
 
         required = TABLE_HEIGHT + CUBE_CLEARANCE
 
-        if name == "Table B" and allow_table_b_contact:
+        if name == "Conveyor B" and allow_table_b_contact:
             required = (
                 TABLE_HEIGHT
                 - PLACEMENT_CONTACT_TOLERANCE
@@ -1112,14 +1187,16 @@ def intercept_moving_cube(cube):
     interaction = ObjectInteraction(robot_a, robot_b, cube)
     hover = PICKUP + np.array([0, 0, 0.18])
 
-    print("\nSTEP 1: Preposition Robot A above conveyor pickup point", np.round(hover, 3), flush=True)
+    print("\nSTEP 1: Preposition Robot A above Conveyor A inner pickup point",
+          np.round(hover, 3), flush=True)
     for _ in range(round(PREPOSITION_TIME / DT)):
         command_precision_tcp(hover)
         step()
     hover_error = float(np.linalg.norm(robot_a_tcp_pose() - hover))
     print(f"Hover TCP error: {hover_error:.4f} m", flush=True)
 
-    print("STEP 2: Lower Robot A to fixed intercept point", np.round(PICKUP, 3), flush=True)
+    print("STEP 2: Lower Robot A to the reachable pickup height",
+          np.round(PICKUP, 3), flush=True)
     n = round(1.4 / DT)
     for k in range(n):
         u = (k + 1) / n
@@ -1129,46 +1206,98 @@ def intercept_moving_cube(cube):
         command_precision_tcp(PICKUP)
         step()
     pickup_error = float(np.linalg.norm(robot_a_tcp_pose() - PICKUP))
-    print(f"Fixed pickup TCP error: {pickup_error:.4f} m", flush=True)
+    print(f"Pickup TCP error: {pickup_error:.4f} m", flush=True)
     if pickup_error > 0.025:
-        raise RuntimeError("Robot A cannot hold fixed pickup point accurately")
+        raise RuntimeError("Robot A cannot hold the pickup point accurately")
 
-    print("STEP 3: Wait for closest conveyor pass and attach with ObjectInteraction", flush=True)
-    away = False
-    previous_phase = None
-    best_error = float('inf')
+    if FIXED_PICKUP_MODE:
+        print("STEP 3: Baseline fixed-point interception (--fixed-pickup)", flush=True)
+    else:
+        print("STEP 3: Continuous local tracking using ACTUAL cube positions", flush=True)
+        print(f"Local zone: +/-{TRACK_WINDOW_X:.2f} m X, "
+              f"+/-{TRACK_WINDOW_Y:.2f} m Y around {np.round(PICKUP[:2], 3)}",
+              flush=True)
+        print("Outside zone: arm holds inner-edge position; near contact: stabilizes.",
+              flush=True)
+
+    armed = False
     caught = False
+    tracked_steps = 0
+    passes = 0
+    best_error = float("inf")
+    previous_cube_pos = None
 
-    for _ in range(round((2 * math.pi / BELT_ANGULAR_SPEED + 1.0) / DT)):
-        command_precision_tcp(PICKUP)
+    max_steps = round((TRACK_MAX_PASSES * 2 * math.pi / BELT_ANGULAR_SPEED + 1) / DT)
+    for _ in range(max_steps):
+        before = np.asarray(get_cube_pose(cube)[0], dtype=float)
+        # Arm only engages when the cube approaches from the negative-Y side
+        # of the inner edge. Determine direction from measured positions,
+        # NOT from a future-trajectory prediction.
+        rising = (previous_cube_pos is not None and
+                  before[1] > previous_cube_pos[1] + 1e-6)
+        if before[1] < PICKUP[1] - 0.12:
+            armed = True
+
+        in_window = (
+            abs(before[0] - PICKUP[0]) <= TRACK_WINDOW_X and
+            abs(before[1] - PICKUP[1]) <= TRACK_WINDOW_Y
+        )
+        moving_in = armed and in_window and rising and before[1] <= PICKUP[1]
+        target = PICKUP.copy()
+        if moving_in and not FIXED_PICKUP_MODE:
+            # A bounded proportional position tracker. It follows the
+            # measured cube near Robot A, but its XY shift is capped.
+            # Taper near the exact inner-edge contact point so the arm can
+            # make a stable fast-belt catch rather than chasing past it.
+            distance = float(np.linalg.norm(before[:2] - PICKUP[:2]))
+            taper = float(np.clip(
+                (distance - 0.025) / (TRACK_LOCK_RADIUS - 0.025),
+                0.0, 1.0
+            ))
+            delta = np.clip(
+                TRACK_FOLLOW_GAIN * taper * (before[:2] - PICKUP[:2]),
+                -TRACK_MAX_SHIFT, TRACK_MAX_SHIFT
+            )
+            target[:2] += delta
+            tracked_steps += 1
+
+        command_precision_tcp(target)
         step()
-        actual_cube_pos = np.array(get_cube_pose(cube)[0])
-        error = float(np.linalg.norm(robot_a_tcp_pose() - actual_cube_pos))
-        phase = (BELT_ANGULAR_SPEED * (elapsed - DT) + math.pi) % (2 * math.pi) - math.pi
-        if error > 0.20:
-            away = True
-        best_error = min(best_error, error)
-        crossed_pickup = (previous_phase is not None and
-                          previous_phase < 0 <= phase and
-                          abs(previous_phase) < 0.15)
-        if away and crossed_pickup:
-            print(f"Closest-pass error: {error:.4f} m at phase {phase:.4f} rad", flush=True)
-            if error <= CONTACT_TOLERANCE:
+        after = np.asarray(get_cube_pose(cube)[0], dtype=float)
+        error = float(np.linalg.norm(robot_a_tcp_pose() - after))
+
+        # Closest passing point detected by the measured Y sign change.
+        # No trajectory-phase estimate or kinematic prediction is used.
+        crossing = (armed and before[1] < PICKUP[1] <= after[1]
+                    and abs(after[0] - PICKUP[0]) < 0.02)
+        if crossing:
+            passes += 1
+            best_error = min(best_error, error)
+            print(f"Local tracking pass {passes}: TCP error {error:.4f} m ",
+                  f"(tracking ticks so far: {tracked_steps})", flush=True)
+            if error <= TRACK_CAPTURE_MAX_ERROR and error <= CONTACT_TOLERANCE:
                 if not interaction.robot_a_grasp():
                     raise RuntimeError("ObjectInteraction rejected Robot A pickup")
-                # Stop kinematically moving the cube BEFORE the next simulation tick.
+                # Critically: disable Conveyor A control BEFORE next step.
                 conveyor_controls_cube = False
                 p.resetBaseVelocity(cube, [0, 0, 0], [0, 0, 0])
-                print("Cube ownership: Robot A; belt continues rotating", flush=True)
+                print("Cube ownership: Robot A; both belts remain moving", flush=True)
                 caught = True
                 if error > PRECISION_GOAL:
-                    print(f"WARNING: pickup passed but missed {PRECISION_GOAL:.3f} m precision goal", flush=True)
+                    print(f"NOTE: pickup is inside grasp tolerance but above "
+                          f"{PRECISION_GOAL:.3f} m precision goal", flush=True)
                 break
-            print("Missed the precise pass; waiting for another revolution", flush=True)
-        previous_phase = phase
+            print("Missed contact; re-center and retry next belt pass", flush=True)
+            armed = False
+
+        previous_cube_pos = before
 
     if not caught:
-        raise RuntimeError(f"Precision intercept unsuccessful; best TCP error {best_error:.4f} m")
+        raise RuntimeError(
+            f"Local pickup unsuccessful after {passes} closest passes; "
+            f"best intercept error {best_error:.4f} m; "
+            f"tracking ticks {tracked_steps}"
+        )
 
     print("STEP 4: Lift the intercepted cube", flush=True)
     initial_z = float(get_cube_pose(cube)[0][2])
@@ -1187,7 +1316,7 @@ def intercept_moving_cube(cube):
         raise RuntimeError("Robot A did not lift the cube sufficiently")
     if interaction.object_owner != robot_a:
         raise RuntimeError("Ownership lost during lift")
-    print("PASS: Precision moving-conveyor pickup and lift", flush=True)
+    print("PASS: Local moving-conveyor pickup and lift", flush=True)
     return interaction
 
 
@@ -1277,34 +1406,18 @@ def find_handoff(relative_a):
 # ============================================================
 
 def placement_positions():
+    """Use inner-edge belt B positions, reachable from the Robot B side.
 
-    preferred = [
-        PREFERRED_PLACE,
-        np.array([1.12, -0.05, CUBE_Z]),
-        np.array([1.06, 0.05, CUBE_Z]),
-        np.array([1.06, -0.05, CUBE_Z]),
-        np.array([1.00, 0.05, CUBE_Z]),
-        np.array([1.12, 0.00, CUBE_Z]),
+    Every candidate lies ON the ellipse. Unlike the old rectangular-table
+    grid, the arm will not release a cube at an off-belt location.
+    """
+    # Preserve the known-good 5 cm Y offset as the first candidate.
+    offsets = [-0.065, 0.065, 0.0, -0.10, 0.10,
+               -0.15, 0.15, -0.21, 0.21, -0.27, 0.27]
+    return [PREFERRED_PLACE.copy()] + [
+        ellipse_path(BELT_B_CENTER, math.pi + offset)
+        for offset in offsets[1:]
     ]
-
-    fallback = [
-        np.array([x, y, CUBE_Z])
-        for x in [0.94, 1.00, 1.06, 1.12]
-        for y in [0, -0.05, 0.05]
-    ]
-
-    result = []
-    seen = set()
-
-    for position in preferred + fallback:
-
-        key = tuple(np.round(position, 4))
-
-        if key not in seen:
-            seen.add(key)
-            result.append(position)
-
-    return result
 
 
 def waypoint_positions(current, target):
@@ -1742,14 +1855,23 @@ def transfer_object(cube, interaction):
         placement["path"][-1]
     )
 
-    print("\nSTEP 14: Releasing cube")
+    print("\nSTEP 14: Releasing cube onto MOVING Conveyor B")
 
     if not interaction.release_object(robot_b):
         raise RuntimeError("Robot B release failed")
     if interaction.object_owner is not None:
         raise RuntimeError("Ownership not cleared on release")
 
+    # The simulated visual belt has no surface velocity. Explicitly register
+    # the released cube as a kinematic load so it circulates with Conveyor B.
+    release_pos = np.asarray(get_cube_pose(cube)[0], dtype=float)
+    register_cube_on_belt_b(cube)
     simulate(120)
+    carried_pos = np.asarray(get_cube_pose(cube)[0], dtype=float)
+    traveled = float(np.linalg.norm(carried_pos[:2] - release_pos[:2]))
+    print("Conveyor B object travel after release:", round(traveled, 4), "m", flush=True)
+    if traveled < 0.08:
+        raise RuntimeError("Cube was released but is not moving on Conveyor B")
 
     print("\nSTEP 15: Returning Robot B home")
 
@@ -1763,42 +1885,46 @@ def transfer_object(cube, interaction):
 
 
 # ============================================================
-# MAIN — ONE COMPLETE CONVEYOR -> A -> B -> TABLE B TRANSFER
+# MAIN — ONE COMPLETE CONVEYOR A -> A -> B -> CONVEYOR B TRANSFER
 # ============================================================
 
 if not DIRECT_MODE:
     p.resetDebugVisualizerCamera(
-        cameraDistance=4.2,
+        cameraDistance=5.6,
         cameraYaw=45,
         cameraPitch=-35,
-        cameraTargetPosition=[-0.3, 0.0, 0.50]
+        cameraTargetPosition=[0.0, 0.0, 0.50]
     )
 
-print(f"Belt radii: {BELT_RADIUS_X:.2f} m x {BELT_RADIUS_Y:.2f} m", flush=True)
-print(f"Belt angular speed: {BELT_ANGULAR_SPEED:.2f} rad/s", flush=True)
+print(f"Both conveyor radii: {BELT_RADIUS_X:.2f} m x {BELT_RADIUS_Y:.2f} m", flush=True)
+print(f"Both conveyor angular speeds: {BELT_ANGULAR_SPEED:.2f} rad/s", flush=True)
 print(f"Robot max joint velocity: {MAX_VELOCITY:.1f} rad/s", flush=True)
+print("Pickup mode:", "known-good fixed intercept" if FIXED_PICKUP_MODE else
+      "bounded continuous local tracking", flush=True)
 print("TEST MODE: simulated fixed-constraint grasps; no verified physical finger/suction contact", flush=True)
 
 try:
     cube = create_cube(cube_path(elapsed))
     conveyor_cube = cube
     conveyor_controls_cube = True
-    print("\n=== MOVING CONVEYOR -> ROBOT A -> ROBOT B -> DESTINATION ===", flush=True)
+    print("\n=== CONVEYOR A -> ROBOT A -> ROBOT B -> CONVEYOR B ===", flush=True)
 
     interaction = intercept_moving_cube(cube)
     transfer_object(cube, interaction)
 
     final_pos = np.asarray(get_cube_pose(cube)[0])
-    on_b = (abs(final_pos[0] - TABLE_B_X) <= 0.24 and
-            abs(final_pos[1]) <= 0.27 and
-            TABLE_HEIGHT <= final_pos[2] <= TABLE_HEIGHT + 0.25)
-    if not on_b:
+    ellipse_r = math.hypot(
+        (final_pos[0] - BELT_B_CENTER[0]) / BELT_RADIUS_X,
+        (final_pos[1] - BELT_B_CENTER[1]) / BELT_RADIUS_Y,
+    )
+    if not belt_b_controls_cube or abs(ellipse_r - 1.0) > 0.03 or abs(final_pos[2] - CUBE_Z) > 0.05:
         raise RuntimeError(
-            f"Release completed but object is not within Table B bounds: {final_pos}"
+            f"Object is not traveling on Conveyor B: final={final_pos}, "
+            f"ellipse radius={ellipse_r:.3f}"
         )
 
-    print("\nPASS: COMPLETE conveyor -> Robot A -> Robot B -> Table B transfer", flush=True)
-    print("Final cube position:", np.round(final_pos, 4), flush=True)
+    print("\nPASS: COMPLETE Conveyor A -> Robot A -> Robot B -> Conveyor B transfer", flush=True)
+    print("Moving object position on Conveyor B:", np.round(final_pos, 4), flush=True)
     print("\nPERFORMANCE SUMMARY", flush=True)
     for label, seconds in TIMINGS.items():
         print(f"{label}: {seconds:.3f} s total", flush=True)
