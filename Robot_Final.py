@@ -150,7 +150,7 @@ IK_SEED_CACHE = {
 }
 
 
-#The custom solver uses a damped least-squares Jacobian update.
+#The custom solver uses a damped least-squares Jacobian update
 IK_DAMPING = 0.075
 IK_ORIENTATION_WEIGHT = 0.70
 IK_MAX_STEP_RAD = 0.17
@@ -201,7 +201,7 @@ CAMERA_KEYS = tuple(CAMERA_PRESETS)
 CURRENT_CAMERA = "1"
 
 
-#Change the PyBullet view without restarting the simulation.
+#Change the PyBullet view without restarting the simulation
 def switch_camera(view_key):
     global CURRENT_CAMERA
     if DIRECT_MODE or view_key not in CAMERA_PRESETS:
@@ -212,7 +212,7 @@ def switch_camera(view_key):
     print(f"[CAMERA] {view_key}: {label}", flush=True)
 
 
-#Read the camera shortcuts from the PyBullet window.
+#Read the camera shortcuts from the PyBullet window
 def poll_camera_controls():
     if DIRECT_MODE:
         return
@@ -233,7 +233,7 @@ platform_collision = p.createCollisionShape(
 )
 
 
-#Build a static belt platform with moving visual markers.
+#Build a static belt platform with moving visual markers
 def create_conveyor(center, color, tile_colors):
     platform_visual = p.createVisualShape(
         p.GEOM_BOX, halfExtents=BELT_HALF_EXTENTS, rgbaColor=color
@@ -310,7 +310,7 @@ PICKUP_FAILURE = None
 PICKUP_COMPLETION_COUNT = 0
 
 
-#Calculate an object's point along an oval belt.
+#Calculate an object's point along an oval belt
 def ellipse_path(center, phase, height=CUBE_Z):
     return np.array([
         center[0] + BELT_RADIUS_X * math.cos(phase),
@@ -319,12 +319,12 @@ def ellipse_path(center, phase, height=CUBE_Z):
     ])
 
 
-#Return a position on Conveyor A for the starting loads.
+#Return a position on Conveyor A for the starting loads
 def source_path(t, phase_offset=0.0):
     return ellipse_path(BELT_CENTER, BELT_ANGULAR_SPEED * t + phase_offset)
 
 
-#Animate the belt markers along the oval paths.
+#Animate the belt markers along the oval paths
 def update_tiles(tiles, center, t):
     for i, tile in enumerate(tiles):
         phase = BELT_ANGULAR_SPEED * t + 2 * math.pi * i / BELT_TILE_COUNT
@@ -338,7 +338,7 @@ def update_tiles(tiles, center, t):
         )
 
 
-#Advance the pickup task, conveyor loads, and physics together.
+#Advance the pickup task, conveyor loads, and physics together
 def step():
     global elapsed, step_counter, ACTIVE_PICKUP, ACTIVE_PICKUP_BELT, READY_PICKUP
     global PICKUP_FAILURE, PICKUP_COMPLETION_COUNT
@@ -408,7 +408,7 @@ def timed(label, function, *args, **kwargs):
     return result
 
 
-#Read the seven actual joint angles from the simulation.
+#Read the seven actual joint angles from the simulation
 def get_joints(robot):
 
     return np.array([
@@ -417,7 +417,7 @@ def get_joints(robot):
     ])
 
 
-#Read the end-effector link position and orientation.
+#Read the end-effector link position and orientation
 def get_wrist_pose(robot):
 
     state = p.getLinkState(
@@ -507,7 +507,7 @@ for name, x, half in [
     IK_TABLES[name] = ghost_body
 
 
-#Set the copy of the robot used for offline IK planning.
+#Set the copy of the robot used for offline IK planning
 def set_ghost_joints(ghost, joints):
 
     for j in range(JOINT_COUNT):
@@ -551,7 +551,7 @@ def validate_fk(
     return pos_error, ori_error
 
 
-#Keep recent IK solutions as useful starting guesses.
+#Keep recent IK solutions as useful starting guesses
 def remember_ik(robot, angles):
 
     key = robot_name(robot)
@@ -584,7 +584,7 @@ def _quat_multiply(a, b):
     ], dtype=float)
 
 
-#Convert orientation error into a three-axis rotation vector.
+#Convert orientation error into a three-axis rotation vector
 def _rotation_vector(target_quat, current_quat):
     target = _quat_normalize(target_quat)
     current = _quat_normalize(current_quat)
@@ -601,7 +601,7 @@ def _rotation_vector(target_quat, current_quat):
     return angle * vector / length
 
 
-#Compute forward kinematics on the planning robot.
+#Compute forward kinematics on the planning robot
 def _fk_at(robot_body, q, client_id):
     for joint in range(JOINT_COUNT):
         p.resetJointState(
@@ -656,7 +656,7 @@ def _get_jacobian_numeric(robot_body, q, client_id):
     return center, orientation, j
 
 
-#Use the calibrated Jacobian calculation for this robot.
+#Use the calibrated Jacobian calculation for this robot
 def _get_custom_jacobian(robot_body, q, client_id):
     if IK_USE_NUMERIC_JACOBIAN.get((client_id, robot_body), False):
         return _get_jacobian_numeric(robot_body, q, client_id)
@@ -691,12 +691,12 @@ def _dls_joint_update(jacobian, linear_error, angular_error,
     return update
 
 
-#Combine position and rotation errors for IK comparisons.
+#Combine position and rotation errors for IK comparisons
 def _pose_metric(linear, angular):
     return float(np.linalg.norm(linear) + 0.25 * np.linalg.norm(angular))
 
 
-#Iterate the damped least-squares update from one joint guess.
+#Iterate the damped least-squares update from one joint guess
 def _solve_ik_seed(ghost, seed, lower, upper, position, orientation,
                    reference, quick):
     q = np.clip(np.asarray(seed, dtype=float), lower, upper)
@@ -709,7 +709,7 @@ def _solve_ik_seed(ghost, seed, lower, upper, position, orientation,
     previous_cost = float('inf')
 
     for iteration in range(max_iter):
-        #Allow the other robot to continue picking during long IK searches.
+        #Allow the other robot to continue picking during long IK searches
         busy_with_pickup = (ghost == IK_COPY.get(
             robot_a if ACTIVE_PICKUP_BELT == "A" else robot_b))
         if ACTIVE_PICKUP is not None and not busy_with_pickup and iteration % 8 == 0:
@@ -765,7 +765,7 @@ def _solve_ik_seed(ghost, seed, lower, upper, position, orientation,
     return best_q, best_pos, best_ori
 
 
-#Try several starting joint positions without using the PyBullet IK solver.
+#Try several starting joint positions without using the PyBullet IK solver
 def calculate_ik(robot, position, orientation, reference=None, quick=False):
     position = np.asarray(position, dtype=float)
     orientation = _quat_normalize(orientation)
@@ -823,7 +823,7 @@ def calculate_ik(robot, position, orientation, reference=None, quick=False):
     return best
 
 
-#Compare geometric and numeric Jacobians at startup.
+#Compare geometric and numeric Jacobians at startup
 def calibrate_our_jacobians():
     for robot, ghost in IK_COPY.items():
         key = (ik_client, ghost)
@@ -850,7 +850,7 @@ def calibrate_our_jacobians():
 calibrate_our_jacobians()
 
 
-#Convert a desired tool tip position into a wrist target.
+#Convert a desired tool tip position into a wrist target
 def wrist_for_tcp(tcp_world, orientation, tcp):
 
     offset = p.rotateVector(
@@ -897,7 +897,7 @@ def wrist_for_cube_pose(
     return np.array(wp), wq
 
 
-#Find how far the oriented object extends downward.
+#Find how far the oriented object extends downward
 def object_vertical_half_extent(object_type, orientation):
     matrix = np.array(p.getMatrixFromQuaternion(orientation)).reshape(3, 3)
     if object_type == "cube":
@@ -909,7 +909,7 @@ def object_vertical_half_extent(object_type, orientation):
     raise ValueError(f"Unknown object shape: {object_type}")
 
 
-#Estimate the object radius needed for clearance checks.
+#Estimate the object radius needed for clearance checks
 def object_horizontal_radius(object_type):
     if object_type == "cube":
 
@@ -919,7 +919,7 @@ def object_horizontal_radius(object_type):
     raise ValueError(f"Unknown object shape: {object_type}")
 
 
-#Check that a box or cylinder is resting in an upright pose.
+#Check that a box or cylinder is resting in an upright pose
 def object_is_upright(object_type, orientation, tolerance=0.16):
     matrix = np.array(p.getMatrixFromQuaternion(orientation)).reshape(3, 3)
     if object_type == "cylinder":
@@ -938,7 +938,7 @@ def placement_orientations(object_type):
             for yaw in (0, math.pi / 2, math.pi, 3 * math.pi / 2)]
 
 
-#Predict a held object's pose from the planning robot.
+#Predict a held object's pose from the planning robot
 def cube_pose_from_ghost(ghost, relative_b):
 
     state = p.getLinkState(
@@ -958,7 +958,7 @@ def cube_pose_from_ghost(ghost, relative_b):
     return np.array(cp), cq
 
 
-#Check that a carried object clears both conveyors.
+#Check that a carried object clears both conveyors
 def cube_clearance_valid(
     cube_position,
     cube_orientation,
@@ -1088,7 +1088,7 @@ def configuration_valid(
     return True, None, None
 
 
-#Check clearance along a full joint-space segment.
+#Check clearance along a full joint-space segment
 def validate_joint_path(
     robot,
     start,
@@ -1121,7 +1121,7 @@ def validate_joint_path(
     return True, None, None
 
 
-#Check the two arm models for nearby contact points.
+#Check the two arm models for nearby contact points
 def robots_separated(joints_a, joints_b, clearance=ROBOT_ROBOT_CLEARANCE):
 
     set_ghost_joints(ik_robot_a, joints_a)
@@ -1145,7 +1145,7 @@ def robots_separated(joints_a, joints_b, clearance=ROBOT_ROBOT_CLEARANCE):
     return True
 
 
-#Check the relative clearance during simultaneous motion.
+#Check the relative clearance during simultaneous motion
 def validate_coordinated_path(
     start_a,
     target_a,
@@ -1166,7 +1166,7 @@ def validate_coordinated_path(
     return True
 
 
-#Send joint targets to PyBullet's position controllers.
+#Send joint targets to PyBullet's position controllers
 def command_joints(robot, target):
 
     for j in range(JOINT_COUNT):
@@ -1180,7 +1180,7 @@ def command_joints(robot, target):
         )
 
 
-#Keep joint motion within the requested speed limit.
+#Keep joint motion within the requested speed limit
 def required_duration(start, target, requested):
 
     max_change = np.max(
@@ -1194,7 +1194,7 @@ def required_duration(start, target, requested):
     return max(requested, minimum)
 
 
-#Wait until the motors finish following their joint targets.
+#Wait until the motors finish following their joint targets
 def settle_robots(targets):
 
     for _ in range(SETTLE_MAX_STEPS):
@@ -1257,7 +1257,7 @@ def move_joints(robot, target, duration=MOVE_TIME):
     settle_robots([(robot, target)])
 
 
-#Move both arms together while checking their joint paths.
+#Move both arms together while checking their joint paths
 def move_both(
     target_a,
     target_b,
@@ -1310,7 +1310,7 @@ def move_both(
     ])
 
 
-#Solve the wrist pose and move the arm to its joint target.
+#Solve the wrist pose and move the arm to its joint target
 def move_pose(robot, position, orientation):
 
     target = calculate_ik(
@@ -1363,7 +1363,7 @@ def move_tcp(robot, target, orientation, tcp):
     move_pose(robot, wrist, orientation)
 
 
-#Create one cube or cylinder with collision geometry.
+#Create one cube or cylinder with collision geometry
 def create_object(object_type, position):
     if object_type == "cube":
         collision = p.createCollisionShape(
@@ -1405,7 +1405,7 @@ PICKUP = np.array([
 ])
 
 
-#Use one custom IK update per simulation frame for moving targets.
+#Use one custom IK update per simulation frame for moving targets
 def command_custom_wrist(robot, target_position, target_orientation, gain=0.55):
     current = get_joints(robot)
     lower, upper = get_limits(robot)
@@ -1425,13 +1425,13 @@ def command_custom_wrist(robot, target_position, target_orientation, gain=0.55):
     command_joints(robot, target)
 
 
-#Track a moving target with Robot A's finger gripper.
+#Track a moving target with Robot A's finger gripper
 def command_precision_tcp(target_tcp):
     wrist = wrist_for_tcp(target_tcp, DOWN, GRIPPER_TCP)
     command_custom_wrist(robot_a, wrist, DOWN)
 
 
-#Find a reachable shared pose for the forward handoff.
+#Find a reachable shared pose for the forward handoff
 def find_handoff(relative_a, object_type="cube"):
 
     print("Searching for handoff...")
@@ -1523,7 +1523,7 @@ def find_handoff(relative_a, object_type="cube"):
     )
 
 
-#List candidate release points near a belt's inner edge.
+#List candidate release points near a belt's inner edge
 def placement_positions(belt="B"):
 
     offsets = [-0.065, 0.065, 0.0, -0.10, 0.10,
@@ -1538,7 +1538,7 @@ def placement_positions(belt="B"):
     ]
 
 
-#Provide raised waypoints when a direct move is blocked.
+#Provide raised waypoints when a direct move is blocked
 def waypoint_positions(current, target):
 
     middle = (np.array(current) + np.array(target)) / 2
@@ -1553,7 +1553,7 @@ def waypoint_positions(current, target):
     ]
 
 
-#Test one release pose and its collision-checked approach.
+#Test one release pose and its collision-checked approach
 def try_placement(
     position,
     orientation,
